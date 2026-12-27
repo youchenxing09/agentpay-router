@@ -1,0 +1,24 @@
+{
+  "name": "agentpay-router",
+  "version": "0.1.0",
+  "description": "Budget-capped model routing for AI agents, with Stellar testnet payment receipts for every paid call.",
+  "main": "index.js",
+  "directories": {
+    "test": "test"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test",
+    "demo": "node scripts/demo.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@stellar/stellar-sdk": "^17.5.0"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  }
+}

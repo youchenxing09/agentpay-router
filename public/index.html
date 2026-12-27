@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentPay Router — budget-capped model routing with Stellar receipts</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b1020; --card:#141b33; --line:#26305a; --txt:#e8ecf8; --mut:#93a0c4; --acc:#6ee7a8; --warn:#fbbf24; --bad:#f87171; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--txt); }
+  main { max-width: 980px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  .sub { color: var(--mut); margin: 0 0 20px; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit,minmax(280px,1fr)); gap:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:14px; }
+  .card h2 { font-size:15px; margin:0 0 10px; color:var(--mut); text-transform:uppercase; letter-spacing:.06em; }
+  .big { font-size:28px; font-weight:700; }
+  .bar { height:10px; background:#0b1020; border-radius:6px; overflow:hidden; margin:8px 0; }
+  .bar i { display:block; height:100%; background:var(--acc); width:0; transition:width .3s; }
+  table { width:100%; border-collapse:collapse; font-size:13.5px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--mut); font-weight:600; }
+  a { color:var(--acc); }
+  .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:12px; border:1px solid var(--line); }
+  .pill.free { color:var(--acc); } .pill.paid { color:#93c5fd; } .pill.queued { color:var(--warn); } .pill.down { color:var(--warn); }
+  label { display:block; font-size:13px; color:var(--mut); margin:10px 0 4px; }
+  input, select, textarea { width:100%; background:#0b1020; color:var(--txt); border:1px solid var(--line); border-radius:8px; padding:9px; font:inherit; }
+  button { background:var(--acc); color:#06281a; border:0; border-radius:9px; padding:10px 18px; font-weight:700; cursor:pointer; margin-top:12px; }
+  button:disabled { opacity:.5; }
+  .row { display:grid; grid-template-columns:1fr 1fr 1fr; gap:10px; }
+  #answer { white-space:pre-wrap; background:#0b1020; border:1px solid var(--line); border-radius:10px; padding:12px; margin-top:12px; display:none; }
+  .mut { color:var(--mut); font-size:13px; }
+  code { font-size:12px; word-break:break-all; }
+</style>
+</head>
+<body>
+<main>
+  <h1>AgentPay Router</h1>
+  <p class="sub">AI agents spend money on models. This router enforces a hard budget cap,
+  routes each task to the cheapest capable tier, and settles every paid call with a
+  verifiable Stellar testnet receipt.</p>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Budget (hard cap)</h2>
+      <div class="big" id="budgetBig">–</div>
+      <div class="bar"><i id="budgetBar"></i></div>
+      <div class="mut" id="budgetNote">–</div>
+      <label>Set cap (USD)</label>
+      <div style="display:flex;gap:8px">
+        <input id="budgetInput" type="number" step="0.01" min="0">
+        <button id="budgetBtn" style="margin-top:0">Set</button>
+      </div>
+    </section>
+    <section class="card">
+      <h2>Stellar testnet account</h2>
+      <div id="stellarBox" class="mut">loading…</div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Try a routed call</h2>
+    <label>Prompt</label>
+    <textarea id="prompt" rows="2">Summarize why agents need spending limits, in two sentences.</textarea>
+    <div class="row">
+      <div><label>Task type</label>
+        <select id="taskType"><option>chat</option><option>code</option><option>reasoning</option><option>vision</option></select></div>
+      <div><label>Min quality (0–10)</label>
+        <input id="minQuality" type="number" min="0" max="10" value="6"></div>
+      <div><label>If over budget</label>
+        <select id="downgrade"><option value="1">Downgrade to free</option><option value="0">Reject call</option></select></div>
+    </div>
+    <button id="callBtn">Route &amp; call</button>
+    <div id="answer"></div>
+  </section>
+
+  <section class="card">
+    <h2>Model tiers</h2>
+    <table id="tiers"><thead><tr><th>Tier</th><th>Model</th><th>$/1k tokens</th><th>Quality chat/code/reason/vision</th><th>Latency</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section class="card">
+    <h2>Call log &amp; receipts</h2>
+    <table id="calls"><thead><tr><th>Time</th><th>Task</th><th>Tier / model</th><th>Cost</th><th>Receipt</th></tr></thead><tbody></tbody></table>
+    <p class="mut">“Queued” means the receipt is stored locally and <b>not yet on-chain</b> (network unreachable). We never display a fake hash.</p>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const money = (n) => "$" + Number(n).toFixed(4);
+
+async function refresh() {
+  const s = await (await fetch("/api/state")).json();
+  const b = s.budget;
+  $("budgetBig").textContent = money(b.remainingUsd) + " left";
+  $("budgetBar").style.width = b.limitUsd ? Math.min(100, b.spentUsd / b.limitUsd * 100) + "%" : "0";
+  $("budgetNote").textContent = `Spent ${money(b.spentUsd)} of ${money(b.limitUsd)} cap. Calls that would exceed the cap are downgraded to the free tier or rejected — never overspent.`;
+  $("budgetInput").value = b.limitUsd;
+  $("stellarBox").innerHTML =
+    `Network: <b>testnet</b> · status: ${s.stellar.ready ? "funded & ready" : "unreachable (receipts queue locally)"}<br>` +
+    `Account: <code>${s.stellar.account}</code><br>` +
+    `<a href="${s.stellar.explorerUrl}" target="_blank" rel="noopener">View on stellar.expert ↗</a>`;
+  $("tiers").querySelector("tbody").innerHTML = s.tiers.map(t =>
+    `<tr><td>${t.label}</td><td><code>${t.model}</code></td><td>${t.pricePer1kUsd === 0 ? "free" : money(t.pricePer1kUsd)}</td>` +
+    `<td>${t.quality.chat}/${t.quality.code}/${t.quality.reasoning}/${t.quality.vision}</td><td>~${t.latencyMs}ms</td></tr>`).join("");
+  $("calls").querySelector("tbody").innerHTML = s.calls.length ? s.calls.map(c => {
+    const r = c.receipt || {};
+    const receipt = r.status === "onchain"
+      ? `<a href="${r.explorerUrl}" target="_blank" rel="noopener">tx ${r.txHash.slice(0, 10)}… ↗</a>`
+      : r.status === "free" ? `<span class="pill free">free — no payment</span>`
+      : `<span class="pill queued">${r.status} — not on-chain yet</span>`;
+    return `<tr><td>${new Date(c.ts).toLocaleTimeString()}</td><td>${c.taskType}<br><span class="mut">${c.promptPreview}</span></td>` +
+      `<td><span class="pill ${c.costUsd ? "paid" : "free"}">${c.tierId}</span> <code>${c.model}</code>${c.downgraded ? ' <span class="pill down">downgraded</span>' : ""}<br><span class="mut">${c.routeReason}</span></td>` +
+      `<td>${c.costUsd ? money(c.costUsd) : "free"}</td><td>${receipt}</td></tr>`;
+  }).join("") : `<tr><td colspan="5" class="mut">No calls yet — try one above.</td></tr>`;
+}
+
+$("callBtn").onclick = async () => {
+  $("callBtn").disabled = true;
+  const box = $("answer"); box.style.display = "block"; box.textContent = "Routing…";
+  try {
+    const resp = await fetch("/api/call", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: $("prompt").value, taskType: $("taskType").value,
+        minQuality: Number($("minQuality").value), allowDowngrade: $("downgrade").value === "1" }) });
+    const data = await resp.json();
+    box.textContent = data.ok
+      ? `${data.answer}\n\n— routed to ${data.call.tierId} (${data.call.model}), cost ${data.call.costUsd ? money(data.call.costUsd) : "free"}, receipt: ${data.call.receipt.status}${data.note ? "\nNote: " + data.note : ""}`
+      : `Rejected (${data.code}): ${data.reason}`;
+  } catch (e) { box.textContent = "Error: " + e.message; }
+  $("callBtn").disabled = false;
+  refresh();
+};
+$("budgetBtn").onclick = async () => {
+  await fetch("/api/budget", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ limitUsd: Number($("budgetInput").value) }) });
+  refresh();
+};
+refresh();
+</script>
+</body>
+</html>
